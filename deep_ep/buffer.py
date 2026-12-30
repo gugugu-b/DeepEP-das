@@ -449,8 +449,9 @@ class Buffer:
         allocate_on_comm_stream: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor, EventOverlap]:
         """
-        Calculate the layout required for later communication. Standard internode and normal MNVL
-        layouts use the legacy kernel. Incompatible low-latency IPC group widths are rejected.
+        Calculate the layout required for later communication. Synchronous EP16 with two groups of
+        eight, 256 experts and top-k 8 can use a fused RDMA histogram when DEEPEP_SYNC_ON_CALLER=1.
+        Other internode and normal MNVL layouts use the legacy kernel. Incompatible low-latency IPC group widths are rejected.
         Set DEEP_EP_DISABLE_LAYOUT_OPT=1 before constructing the Buffer to force the legacy
         kernel for both layout APIs.
 

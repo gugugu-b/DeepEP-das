@@ -9,22 +9,22 @@ namespace deep_ep {
 namespace layout {
 
 // Single-pass dispatch layout, adapted from dpep_layout_v1. Each token contributes
-// once per selected expert, but only once per distinct intranode destination rank.
+// once per selected expert, but only once per destination rank and RDMA group.
 namespace {
 constexpr int kThreads = kHistogramThreads;
 constexpr int kMaxBlocks = 80;
 
-template <bool kEP2Top8>
+template <bool kEP2Top8, bool kDual = false>
 __global__ void layout_histogram(const int64_t *__restrict__ topk, int *__restrict__ per_rank,
                                  int *__restrict__ per_expert,
                                  bool *__restrict__ in_rank, int64_t *__restrict__ scratch,
-                                 int tokens, int top_k, int ranks, int experts) {
+                                 int tokens, int top_k, int ranks, int experts, int *__restrict__ per_rdma) {
     extern __shared__ int hist[];
     const int tid = threadIdx.x;
-    const int nr = kEP2Top8 ? 2 : ranks;
-    const int ne = kEP2Top8 ? 256 : experts;
-    const int k = kEP2Top8 ? 8 : top_k;
-    const int size = ne + nr;
+    const int nr = kDual ? 16 : (kEP2Top8 ? 2 : ranks);
+    const int ne = (kDual || kEP2Top8) ? 256 : experts;
+    const int k = (kDual || kEP2Top8) ? 8 : top_k;
+    const int size = ne + nr + (kDual ? 2 : 0);
     for (int i = tid; i < size; i += kThreads)
         hist[i] = 0;
     __syncthreads();
@@ -39,12 +39,22 @@ __global__ void layout_histogram(const int64_t *__restrict__ topk, int *__restri
                 mask |= 1u << (e / (ne / nr));
             }
         }
+        if constexpr (kDual) {
+            // A routed token contributes once per node even if multiple ranks
+            // on that node receive it. Ballots include only active tail lanes.
+            #pragma unroll
+            for (int node = 0; node < 2; ++node) {
+                const int count = __popcll(__ballot(mask & (0xffu << (8 * node))));
+                if (tid % warpSize == 0)
+                    atomicAdd(hist + ne + nr + node, count);
+            }
+        }
         auto *dst = in_rank + static_cast<int64_t>(t) * nr;
         for (int r = 0; r < nr; ++r) {
             const bool hit = (mask >> r) & 1u;
             dst[r] = hit;
-            if constexpr (kEP2Top8) {
-                // Aggregate the two hot bins once per wave, including a partial tail.
+            if constexpr (kEP2Top8 || kDual) {
+                // Aggregate hot bins once per wave, including a partial tail.
                 const int count = __popcll(__ballot(hit));
                 if (tid % warpSize == 0)
                     atomicAdd(hist + ne + r, count);
@@ -71,8 +81,10 @@ __global__ void layout_histogram(const int64_t *__restrict__ topk, int *__restri
         }
         if (i < ne)
             per_expert[i] = value;
-        else
+        else if (!kDual || i < ne + nr)
             per_rank[i - ne] = value;
+        else
+            per_rdma[i - ne - nr] = value;
     }
 }
 } // namespace
@@ -194,15 +206,18 @@ void get_dispatch_layout(const int64_t *topk_idx, int *num_tokens_per_rank,
                          int *num_tokens_per_rdma_rank, int *num_tokens_per_expert,
                          bool *is_token_in_rank, int num_tokens, int num_topk, int num_ranks,
                          int num_experts, hipStream_t stream, bool allow_histogram, int64_t *scratch) {
-    if (allow_histogram && use_histogram(num_ranks, num_experts) && (num_tokens <= kThreads || scratch)) {
-        EP_HOST_ASSERT(num_tokens_per_rdma_rank == nullptr);
+    const bool dual = num_tokens_per_rdma_rank && num_ranks == 16 && num_experts == 256 &&
+                      num_topk == 8 && NUM_MAX_NVL_PEERS == 8;
+    if (allow_histogram && (dual || use_histogram(num_ranks, num_experts)) && (num_tokens <= kThreads || scratch)) {
+        EP_HOST_ASSERT(dual || num_tokens_per_rdma_rank == nullptr);
         const int blocks = std::max(1, std::min(kMaxBlocks, DIVUP(num_tokens, kThreads)));
-        const auto bytes = (num_experts + num_ranks) * sizeof(int);
+        const auto bytes = (num_experts + num_ranks + (dual ? 2 : 0)) * sizeof(int);
         const bool ep2 = num_ranks == 2 && num_experts == 256 && num_topk == 8;
-        auto kernel = ep2 ? layout_histogram<true> : layout_histogram<false>;
+        auto kernel = dual ? layout_histogram<false, true> :
+                             (ep2 ? layout_histogram<true> : layout_histogram<false>);
         hipLaunchKernelGGL(kernel, dim3(blocks), dim3(kThreads), bytes, stream,
                            topk_idx, num_tokens_per_rank, num_tokens_per_expert, is_token_in_rank, scratch,
-                           num_tokens, num_topk, num_ranks, num_experts);
+                           num_tokens, num_topk, num_ranks, num_experts, num_tokens_per_rdma_rank);
         CUDA_CHECK(hipGetLastError());
         return;
     }

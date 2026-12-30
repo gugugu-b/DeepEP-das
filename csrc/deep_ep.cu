@@ -610,6 +610,31 @@ Buffer::get_dispatch_layout(const torch::Tensor &topk_idx, int num_experts,
         return {ranks, std::nullopt, experts, mask, std::nullopt};
     }
 
+    // Two fixed IPC groups of eight. Allocate private counters on the caller
+    // stream so concurrent calls and captured graphs never share a histogram.
+    if (use_layout_opt && !previous_event && !async && !allocate_on_comm_stream &&
+        !normal_mnnvl && num_ranks == 16 && num_rdma_ranks == 2 && num_nvl_ranks == 8 &&
+        NUM_MAX_NVL_PEERS == 8 && num_experts == 256 && topk_idx.size(1) == 8 &&
+        is_internode_available() && sync_on_caller()) {
+        const auto stream = get_current_torch_stream();
+        EP_HOST_ASSERT(!destroyed && stream.device_index() == device_id);
+        EP_HOST_ASSERT(topk_idx.is_cuda() && topk_idx.get_device() == device_id);
+        EP_HOST_ASSERT(topk_idx.scalar_type() == torch::kInt64);
+        const auto opts = topk_idx.options().dtype(torch::kInt32);
+        auto ranks = at::empty({num_ranks}, opts);
+        auto rdma = at::empty({num_rdma_ranks}, opts);
+        auto experts = at::empty({num_experts}, opts);
+        auto mask = at::empty({topk_idx.size(0), num_ranks}, opts.dtype(torch::kBool));
+        torch::Tensor counters;
+        if (topk_idx.size(0) > layout::kHistogramThreads)
+            counters = at::zeros({num_experts + num_ranks + num_rdma_ranks}, topk_idx.options());
+        layout::get_dispatch_layout(topk_idx.data_ptr<int64_t>(), ranks.data_ptr<int>(), rdma.data_ptr<int>(),
+                                    experts.data_ptr<int>(), mask.data_ptr<bool>(), topk_idx.size(0), 8,
+                                    num_ranks, num_experts, stream, true,
+                                    counters.defined() ? counters.data_ptr<int64_t>() : nullptr);
+        return {ranks, rdma, experts, mask, std::nullopt};
+    }
+
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
     auto compute_stream = get_current_torch_stream();
