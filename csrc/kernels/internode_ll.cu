@@ -2349,6 +2349,25 @@ void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
 #undef DISPATCH_LAUNCH_CASE
 }
 
+#ifdef DEEPEP_BNXT_TAILHASH
+constexpr uint64_t kHashMask = 0x0000ffffffffffffULL;
+
+// All 64 lanes participate. Fold high bits into the low 48 so the last
+// BF16 of every word is covered too. Reload on every retry (remote DMA).
+template <size_t Bytes>
+__device__ __forceinline__ uint64_t bnxt_tailhash48(const void* base, int row, int lane) {
+    const auto* words = reinterpret_cast<const uint64_t*>(
+        static_cast<const uint8_t*>(base) + size_t(row) * Bytes);
+    uint64_t h = 0;
+    for (int i = lane; i < Bytes / sizeof(uint64_t); i += kWarpSize)
+        h ^= static_cast<uint64_t>(ld_volatile_global(words + i));
+    #pragma unroll
+    for (int d = kWarpSize / 2; d; d /= 2)
+        h ^= __shfl_xor(static_cast<unsigned long long>(h), d, kWarpSize);
+    return (h ^ (h >> 48)) & kHashMask;
+}
+#endif
+
 template <int kHidden, int kNumMaxTopk, int kNumMaxExperts>
 __global__ __launch_bounds__(1024, 1) void
 combine_ll_layered_opt(void* combined_x,
@@ -2646,15 +2665,25 @@ combine_ll_layered_opt(void* combined_x,
             const auto src_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_send_x_vec) + ori_combine_send_bytes + remote_node * num_max_dispatch_tokens_per_rank * num_bytes_per_slot);
             const auto dst_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) + local_node * num_max_dispatch_tokens_per_rank * num_bytes_per_slot);
 
-            internode_ll_putmem_nbi(
-            reinterpret_cast<signed char*>(dst_ptr), reinterpret_cast<signed char*>(src_ptr), num_ranks, dst_rank, remote_node, process_tokens * num_bytes_per_slot); // use remote_node qp
-
-            // Notify the peer node of the same rank
-            int64_t* dst_flag_ptr =(rdma_node_recv_flag + local_node);
-            if (lane_id == 0) {
-                internode_ll_long_atomic_add_thread(dst_flag_ptr, 1, num_ranks, dst_rank, remote_node); // use remote_node qp
-
+            if (process_tokens > 0) {
+                internode_ll_putmem_nbi(dst_ptr, src_ptr, num_ranks, dst_rank, remote_node,
+                                         process_tokens * num_bytes_per_slot);
             }
+            uint64_t signal = 1;  // high 16 bits zero means no valid rows
+#ifdef DEEPEP_BNXT_TAILHASH
+            // Trailing tokens with an empty rank mask were never written.
+            int last = process_tokens - 1;
+            const auto* masks = node_topk_froward_rank_mask + remote_node * num_max_dispatch_tokens_per_rank;
+            if (lane_id == 0)
+                while (last >= 0 && !__ldg(masks + last)) --last;
+            last = __shfl(last, 0, kWarpSize);
+            if (last >= 0)
+                signal = (uint64_t(last + 1) << 48) |
+                         bnxt_tailhash48<num_bytes_per_slot>(src_ptr, last, lane_id);
+#endif
+            if (lane_id == 0)
+                internode_ll_long_atomic_add_thread(rdma_node_recv_flag + local_node,
+                    static_cast<int64_t>(signal), num_ranks, dst_rank, remote_node);
         }
     }
     // After all CUs have processed the cross-node tokens, they then process the intra-node tokens.
@@ -2711,67 +2740,24 @@ LOW_LATENCY_COMBINE_RECV:
     if ((phases & LOW_LATENCY_RECV_PHASE) == 0)
         return;
     if (sm_id == 0 && warp_id < nodes_nums && local_node != warp_id) {
+        unsigned long long signal = 0;
         if (lane_id == 0) {
-            #ifdef DEEPEP_DEVICE_DEBUG
-                long long int start;
-                bool isTimeout = false;
-                asm volatile("s_memtime %0\n"
-                            "s_waitcnt lgkmcnt(0)\n"
-                            : "=s"(start) :);
-                bool print_log = false;
-            #endif
-            while ((ld_volatile_global(reinterpret_cast<int*>(rdma_node_recv_flag + warp_id))) == 0){
+            while (!(signal = ld_volatile_global(rdma_node_recv_flag + warp_id)))
                 __builtin_amdgcn_s_sleep(NUM_WAIT_CYCLES_TIMES_64);
-                #ifdef DEEPEP_DEVICE_DEBUG
-                    long long int now;
-                    asm volatile("s_memtime %0\n"
-                                "s_waitcnt lgkmcnt(0)\n"
-                                : "=s"(now) :);
-                    if ((now - start) > TIMEOUT_NCYCLES && (!print_log)) {
-                        print_log = true;
-                        printf("rank %d combine recv reduced token magic %d TIMEOUT at %s:%d  %s  block(%d,%d,%d) thread(%d,%d,%d)\n", rank, magic, __FILE__, __LINE__, __PRETTY_FUNCTION__,
-                            blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, threadIdx.y, threadIdx.z);
-                        // assert(0);
-                        // break;
-                    }
-                #endif
-            };
-
-            // __hip_atomic_store((curr_xdp_reg), (uint32_t)XDP_FLUSH_VAL, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
-            // __threadfence_system();
-            // int* read_value_ptr = reinterpret_cast<int*>(rdma_node_recv_flag + nodes_nums);
-            // *read_value_ptr = 0XEFEAABBC;
-            // const auto process_tokens = __ldg(node_tokens + warp_id);
-            // const auto write_dst_ptr = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(rdma_recv_x_vec) +
-            //             warp_id * num_max_dispatch_tokens_per_rank * num_bytes_per_slot + process_tokens * num_bytes_per_slot - sizeof(int));
-            // internode::shmem_int_get(read_value_ptr, write_dst_ptr, 1, rank); // use warp_id qp
-            // {
-            //     #ifdef DEEPEP_DEVICE_DEBUG
-            //         long long int start;
-            //         bool isTimeout = false;
-            //         bool print_log = false;
-            //         asm volatile("s_memtime %0\n"
-            //                     "s_waitcnt lgkmcnt(0)\n"
-            //                     : "=s"(start) :);
-            //     #endif
-            //     while ((*read_value_ptr == 0XEFEAABBC)) {
-            //         internode::shmem_int_get(read_value_ptr, write_dst_ptr, 1, rank); // use warp_id qp
-            //         __builtin_amdgcn_s_sleep(NUM_WAIT_CYCLES_TIMES_64);
-            //         __threadfence_system();
-            //         #ifdef DEEPEP_DEVICE_DEBUG
-            //             long long int now;
-            //             asm volatile("s_memtime %0\n"
-            //                         "s_waitcnt lgkmcnt(0)\n"
-            //                         : "=s"(now) :);
-            //             if ((now - start) > TIMEOUT_NCYCLES && (!print_log)) {
-            //                 print_log = true;
-            //                 printf("rank %d combine shmem_int_get last recv int magic %d TIMEOUT at %s:%d  %s  block(%d,%d,%d) thread(%d,%d,%d)\n", rank, magic, __FILE__, __LINE__, __PRETTY_FUNCTION__,
-            //                     blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, threadIdx.y, threadIdx.z);
-            //             }
-            //         #endif
-            //     }
-            // }
         }
+#ifdef DEEPEP_BNXT_TAILHASH
+        signal = __shfl(signal, 0, kWarpSize);
+        const int last = int(signal >> 48) - 1;
+        if (last >= num_max_dispatch_tokens_per_rank) {
+            printf("BNXT tailhash invalid row %d on rank %d\n", last, rank);
+            __builtin_trap();
+        }
+        if (last >= 0) {
+            const auto* base = rdma_recv_x_vec + warp_id * num_max_dispatch_tokens_per_rank * num_bytes_per_slot;
+            while (bnxt_tailhash48<num_bytes_per_slot>(base, last, lane_id) != (signal & kHashMask))
+                __builtin_amdgcn_s_sleep(NUM_WAIT_CYCLES_TIMES_64);
+        }
+#endif
     }
     __threadfence_system();
     grid_barrier(global_atomic_counter, 3 * num_sms, false, 3, magic, rank);
@@ -2832,6 +2818,9 @@ void combine_ll_layered_opt(void* combined_x,
                             void* workspace, int num_device_sms, int num_sms, hipStream_t stream,
                             int phases, int num_layered_nvl_peers) {
 
+#ifdef DEEPEP_BNXT_TAILHASH
+    EP_HOST_ASSERT(num_max_dispatch_tokens_per_rank <= 65535);
+#endif
     constexpr int kNumMaxTopk = 16;
     constexpr int kNumMaxExperts = 896;
     // Check workspace

@@ -96,6 +96,7 @@ QueuePair::QueuePair(struct ibv_pd* pd, int gda_provider) {
 #endif //defined(GDA_IONIC)
 #if defined(GDA_BNXT)
   case GDAProvider::BNXT:
+    CHECK_NNULL(gpuHdpReg, "Thor2 HDP register");
     gda_op_rdma_write = BNXT_RE_WR_OPCD_RDMA_WRITE;
     gda_op_rdma_read  = BNXT_RE_WR_OPCD_RDMA_READ;
     gda_op_atomic_fa  = BNXT_RE_WR_OPCD_ATOMIC_FA;
@@ -343,6 +344,11 @@ __device__ void QueuePair::quiet_single() {
 
 __device__ void QueuePair::quiet_dp_single_lane() {
   switch (gda_provider_) {
+#if defined(GDA_BNXT)
+  case GDAProvider::BNXT:
+    if (is_thread_zero_in_wave()) bnxt_quiet_single();
+    return;
+#endif
 #if defined(GDA_MLX5)
   case GDAProvider::MLX5:
   if (is_thread_zero_in_wave()) {
@@ -389,6 +395,11 @@ __device__ void QueuePair::put_nbi_dp(void *dest, const void *source, size_t nel
   uintptr_t dst = reinterpret_cast<uintptr_t>(dest);
   check_link_up();
   switch (gda_provider_) {
+#if defined(GDA_BNXT)
+  case GDAProvider::BNXT:
+    bnxt_post_wqe_rma_single(nelems, src, dst, gda_op_rdma_write, true);
+    return;
+#endif
 #if defined(GDA_MLX5)
   case GDAProvider::MLX5:
   mlx5_post_wqe_rma_dp_single_lane(nelems, src, dst, gda_op_rdma_write);
@@ -439,6 +450,11 @@ __device__ void QueuePair::atomic_nofetch_dp(void *dest, int64_t atomic_data, in
   uintptr_t dst = reinterpret_cast<uintptr_t>(dest);
   check_link_up();
   switch (gda_provider_) {
+#if defined(GDA_BNXT)
+  case GDAProvider::BNXT:
+    bnxt_post_wqe_amo(dst, gda_op_atomic_fa, atomic_data, 0, false);
+    return;
+#endif
 #if defined(GDA_MLX5)
   case GDAProvider::MLX5:
   mlx5_post_wqe_amo_dp_single_lane(sizeof(int64_t), dst, gda_op_atomic_fa, atomic_data, atomic_cmp, false);

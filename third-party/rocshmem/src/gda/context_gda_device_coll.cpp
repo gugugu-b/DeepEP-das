@@ -150,8 +150,8 @@ __device__ void GDAContext::internal_atomic_barrier(int pe, int PE_start,
  * 统一走基于 put 的 direct barrier（pSync 大小 ROCSHMEM_BARRIER_SYNC_SIZE = 256 足够）。
  */
 __device__ static inline bool gda_use_direct_barrier(int gda_provider, int PE_size) {
-#if defined(GDA_XSC)
-  if (gda_provider == GDAProvider::XSC) {
+#if defined(GDA_XSC) || defined(GDA_BNXT)
+  if (gda_provider == GDAProvider::XSC || gda_provider == GDAProvider::BNXT) {
     return true;
   }
 #endif

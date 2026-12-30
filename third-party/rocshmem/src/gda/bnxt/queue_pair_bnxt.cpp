@@ -118,7 +118,12 @@ __device__ void QueuePair::bnxt_ring_doorbell(uint32_t slot_idx) {
   uint64_t key_hi;
 
   if (gpuHdpReg != nullptr) {
+    __threadfence_system();
     __hip_atomic_store(reinterpret_cast<uint32_t*>(gpuHdpReg), (uint32_t)0x1, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    // Drain the posted MMIO write before the doorbell becomes visible.
+    (void)__hip_atomic_load(reinterpret_cast<volatile uint32_t*>(gpuHdpReg),
+                            __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   }
   epoch = (bnxt_sq.flags & BNXT_RE_FLAG_EPOCH_TAIL_MASK) << BNXT_RE_DB_EPOCH_TAIL_SHIFT;
 
@@ -217,8 +222,8 @@ __device__ void QueuePair::bnxt_quiet_single() {
 }
 
 __device__ void QueuePair::bnxt_write_rma_wqe(uintptr_t raddr, uintptr_t laddr, int32_t length, uint8_t opcode) {
-  struct bnxt_re_bsqe hdr;
-  struct bnxt_re_rdma rdma;
+  struct bnxt_re_bsqe hdr{};
+  struct bnxt_re_rdma rdma{};
   struct bnxt_re_sge sge;
   struct bnxt_re_bsqe *hdr_ptr;
   struct bnxt_re_rdma *rdma_ptr;
@@ -260,7 +265,7 @@ __device__ void QueuePair::bnxt_write_rma_wqe(uintptr_t raddr, uintptr_t laddr, 
   if (!inline_msg) {
     /* Populate SG Segment */
     sge.pa     = laddr;
-    sge.lkey   = lkey;
+    sge.lkey   = select_local_lkey(laddr, length, true);
     sge.length = length;
   }
 
@@ -328,64 +333,15 @@ __device__ void QueuePair::bnxt_post_wqe_rma_single(int32_t length, uintptr_t la
 __device__ uint32_t QueuePair::bnxt_write_amo_wqe(uintptr_t raddr, uint8_t opcode,
                                                   int64_t atomic_data, int64_t atomic_cmp,
                                                   bool fetching) {
-  struct bnxt_re_bsqe hdr;
-  struct bnxt_re_atomic amo;
-  struct bnxt_re_sge sge;
-  struct bnxt_re_bsqe *hdr_ptr;
-  struct bnxt_re_atomic *amo_ptr;
-  struct bnxt_re_sge *sge_ptr;
-  uint32_t wqe_size;
-  uint32_t wqe_type;
-  uint32_t hdr_flags;
-
-  uint32_t atomic_idx = 0;
-  uint32_t length = sizeof(uint64_t);
-
-  bnxt_poll_cq_until(GDA_BNXT_WQE_SLOT_COUNT);
-
-  hdr_ptr = (struct bnxt_re_bsqe*)   bnxt_re_get_hwqe(&bnxt_sq, 0);
-  amo_ptr = (struct bnxt_re_atomic*) bnxt_re_get_hwqe(&bnxt_sq, 1);
-  sge_ptr = (struct bnxt_re_sge*)    bnxt_re_get_hwqe(&bnxt_sq, 2);
-
-  /* Populate Header Segment */
-  wqe_size  = BNXT_RE_HDR_WS_MASK & GDA_BNXT_WQE_SLOT_COUNT;
-  hdr_flags = ((uint32_t) BNXT_RE_HDR_FLAGS_MASK)
-            & ((uint32_t) BNXT_RE_WR_FLAGS_SIGNALED);
-  wqe_type  = BNXT_RE_HDR_WT_MASK & opcode;
-
-  hdr.rsv_ws_fl_wt  = (wqe_size  << BNXT_RE_HDR_WS_SHIFT)
-                    | (hdr_flags << BNXT_RE_HDR_FLAGS_SHIFT)
-                    | wqe_type;
-  hdr.key_immd = rkey;
-  hdr.lhdr.rva = raddr;
-
-  /* Populate AMO Segment */
-  amo.swp_dt = atomic_data;
-  amo.cmp_dt = atomic_cmp;
-
-  /* Populate SG Segment - (Return address of atomic) */
-  if (fetching) {
-    atomic_idx = fetching_atomic_idx++ % FETCHING_ATOMIC_CNT;
-    sge.pa     = (uint64_t) &fetching_atomic[atomic_idx];
-    sge.lkey   = fetching_atomic_lkey;
-  } else {
-    sge.pa     = (uint64_t) nonfetching_atomic;
-    sge.lkey   = nonfetching_atomic_lkey;
+  // DeepEP-only contract: the normal path publishes cumulative counters,
+  // LL publishes single-writer flags. Never submit a Thor2 atomic WQE.
+  if (fetching || opcode != gda_op_atomic_fa || inline_threshold < sizeof(atomic_data)) {
+    printf("BNXT requires a single-writer 64-bit inline signal\n");
+    abort();
   }
-  sge.length = length;
-
-  /* Write WQE to SQ */
-  memcpy(hdr_ptr, &hdr, sizeof(struct bnxt_re_bsqe));
-  memcpy(amo_ptr, &amo, sizeof(struct bnxt_re_atomic));
-  memcpy(sge_ptr, &sge, sizeof(struct bnxt_re_sge));
-
-  /* Populate MSN Table */
-  bnxt_re_fill_psns_for_msntbl(&bnxt_sq, length);
-
-  /* Update SQ Pointer */
-  bnxt_re_incr_tail(&bnxt_sq, GDA_BNXT_WQE_SLOT_COUNT);
-
-  return atomic_idx;
+  bnxt_write_rma_wqe(raddr, reinterpret_cast<uintptr_t>(&atomic_data),
+                     sizeof(atomic_data), gda_op_rdma_write);
+  return 0;
 }
 
 __device__ uint64_t QueuePair::bnxt_post_wqe_amo(uintptr_t raddr, uint8_t opcode,

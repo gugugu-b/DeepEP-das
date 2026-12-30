@@ -80,6 +80,7 @@ void GDABackend::bnxt_initialize_gpu_qp(QueuePair* gpu_qp, int conn_num) {
 
   /* Export Memory Keys */
   gpu_qp->lkey = heap_mr->lkey;
+  gpu_qp->lkey_hdp = heap_mr_hdp ? heap_mr_hdp->lkey : heap_mr->lkey;
   gpu_qp->rkey = heap_rkey[conn_num % num_pes];
 
   /* Export Inline Threshold */
@@ -163,6 +164,19 @@ void GDABackend::bnxt_create_cqs(int cqe) {
 }
 
 void GDABackend::bnxt_create_qps(int sq_length) {
+  // This Thor2 build only supports the tested profile. Fail before posting
+  // any WQE, including when invoked outside the DeepEP launch scripts.
+  auto require = [](const char* key, const char* expected) {
+    const char* actual = std::getenv(key);
+    if (actual && strcmp(actual, expected)) {
+      fprintf(stderr, "Thor2 requires %s=%s, got %s\n", key, expected, actual);
+      abort();
+    }
+  };
+  require("ROCSHMEM_GDA_BNXT_RDMA_ATOMIC", "0");
+  require("ROCSHMEM_GDA_BNXT_DB_ORDER", "3");
+  require("ROCSHMEM_GDA_BNXT_SQ_IN_HOST", "2");
+  require("ROCSHMEM_DISABLE_HDP_FLUSH", "0");
   struct ibv_qp_init_attr ib_qp_attr;
   struct bnxt_re_dv_umem_reg_attr umem_attr;
   void *sq_ptr;
@@ -192,13 +206,23 @@ void GDABackend::bnxt_create_qps(int sq_length) {
     CHECK_ZERO(err, "bnxt_re_dv_qp_mem_alloc");
 
     /* Alloc SQ */
-    CHECK_HIP(hipExtMallocWithFlags(&sq_ptr, bnxt_qps[i].mem_info.sq_len, hipDeviceMallocUncached));
-    CHECK_HIP(hipMemset(sq_ptr, 0,  bnxt_qps[i].mem_info.sq_len));
-    bnxt_qps[i].mem_info.sq_va = (uint64_t) sq_ptr;
-    bnxt_qps[i].sq_buf = sq_ptr;
+    const auto& info = bnxt_qps[i].mem_info;
+    // One allocation covers both SQ and MSN. DV registers the CPU VA,
+    // while the device queue must use the mapped HIP address.
+    CHECK_HIP(hipHostMalloc(&sq_ptr, info.sq_len, hipHostMallocCoherent | hipHostMallocMapped));
+    memset(sq_ptr, 0, info.sq_len);
+    bnxt_qps[i].mem_info.sq_va = reinterpret_cast<uintptr_t>(sq_ptr);
+    void* device_sq = nullptr;
+    CHECK_HIP(hipHostGetDevicePointer(&device_sq, sq_ptr, 0));
+    bnxt_qps[i].sq_buf = device_sq;
 
     /* Obtain MSN Table Pointer */
-    msntbl_len             = (bnxt_qps[i].mem_info.sq_psn_sz * bnxt_qps[i].mem_info.sq_npsn);
+    msntbl_len = uint64_t(info.sq_psn_sz) * info.sq_npsn;
+    if (!info.sq_npsn || info.sq_psn_sz < 8 || (info.sq_psn_sz & (info.sq_psn_sz - 1)) ||
+        uint64_t(info.sq_slots) * 16 + msntbl_len > info.sq_len) {
+      fprintf(stderr, "Invalid BNXT SQ/MSN layout\n");
+      abort();
+    }
     msntbl_offset          = bnxt_qps[i].mem_info.sq_len - msntbl_len;
     bnxt_qps[i].msntbl     = (void*) ((char*) bnxt_qps[i].sq_buf + msntbl_offset);
     bnxt_qps[i].msn_tbl_sz = bnxt_qps[i].mem_info.sq_npsn;

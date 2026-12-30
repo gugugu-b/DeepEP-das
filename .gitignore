@@ -7,3 +7,15 @@ build/
 deep_ep/.calibration/
 .vscode/
 */cmake-build-*/
+
+/upstream/
+/logs/
+/wheels/
+/build_/
+/dist/
+/src/
+/third-party/rocshmem_install/
+*.egg-info/
+*.whl
+*.so
+__pycache__/

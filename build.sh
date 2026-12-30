@@ -126,7 +126,7 @@ echo "ROCM_DISABLE_MULTIQP=$ROCM_DISABLE_MULTIQP"
 build_rocshmem()
 {
     cd third-party/rocshmem/
-    git config --global --add safe.directory .
+
     if [ ! -d "build" ]; then
         mkdir -p build
     fi
@@ -188,6 +188,10 @@ if [ "$USE_ROCSHMEM" == "ON" ]; then
         # 只编 xsc：MS200s 无 RDMA atomic，normal 模式 head/tail 固定写累计值。
         # BUILD_ALL_NIC 不加该宏：由 Buffer 在 rocSHMEM init 后按实际 provider 决定（见 Buffer::rdma_atomic_set）
         COMPILE_OPTIONS="-DDEEPEP_NO_RDMA_ATOMIC $COMPILE_OPTIONS"
+    fi
+    if [ "$BUILD_BNXT" = ON ]; then
+        export DEEPEP_BNXT_TAILHASH=1
+        COMPILE_OPTIONS="-DDEEPEP_BNXT_TAILHASH -DDEEPEP_NO_RDMA_ATOMIC $COMPILE_OPTIONS"
     fi
     SHMEM_LINK_OPTIONS=${SHMEM_LINK_OPTIONS:="-Wl,-rpath,${SHMEM_INSTALL_PREFIX}/lib/ -l:librocshmem.a"}
 fi
@@ -301,16 +305,16 @@ echo "Using Python: $(which python3)"
 python3 --version
 if [ "$USE_NVSHMEM" == "ON" ]; then
     if [ "$BUILD_SHCA" == "ON" ]; then
-        python setup.py bdist_wheel --shmem=nv --build_shca
+        python3 setup.py bdist_wheel --shmem=nv --build_shca
     else
-        python setup.py bdist_wheel --shmem=nv
+        python3 setup.py bdist_wheel --shmem=nv
     fi
 fi
 if [ "$USE_ROCSHMEM" == "ON" ]; then
     if [ "$BUILD_SHCA" == "ON" ]; then
-        python setup.py bdist_wheel --shmem=rocm --build_shca
+        python3 setup.py bdist_wheel --shmem=rocm --build_shca
     else
-        python setup.py bdist_wheel --shmem=rocm
+        python3 setup.py bdist_wheel --shmem=rocm
     fi
 fi
 echo "✅ Build complete:"

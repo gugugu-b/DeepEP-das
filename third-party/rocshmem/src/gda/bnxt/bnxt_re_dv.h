@@ -111,13 +111,10 @@ struct bnxt_re_dv_db_region_attr {
 	__u64 *dbr;
 };
 
-#ifdef EXPERIMENTAL_APIS
 struct bnxt_re_dv_db_region_attr *
 bnxt_re_dv_alloc_db_region(struct ibv_context *ctx);
 int bnxt_re_dv_free_db_region(struct ibv_context *ctx,
 			      struct bnxt_re_dv_db_region_attr *attr);
-#endif
-
 int bnxt_re_dv_get_default_db_region(struct ibv_context *ibvctx,
 				     struct bnxt_re_dv_db_region_attr *out);
 
@@ -144,6 +141,21 @@ struct bnxt_re_dv_cq_init_attr {
 struct bnxt_re_dv_cq_attr {
 	uint32_t ncqe; /* no. of entries */
 	uint32_t cqe_size; /* size of entries */
+};
+
+/* DV WQE mode values for wqe_mode field in bnxt_re_dv_qp_init_attr
+ * and bnxt_re_dv_qp_mem_info.  Set BNXT_RE_DV_QP_COMP_MASK_WQE_MODE in
+ * comp_mask to activate; otherwise the device default WQE mode is used.
+ */
+enum bnxt_re_dv_wqe_mode {
+	BNXT_RE_DV_WQE_MODE_DEFAULT  = 0x00, /* use device default */
+	BNXT_RE_DV_WQE_MODE_VARIABLE = 0x01,
+	BNXT_RE_DV_WQE_MODE_STATIC   = 0x02,
+};
+
+/* Compatibility mask flags for bnxt_re_dv_qp_init_attr */
+enum {
+	BNXT_RE_DV_QP_COMP_MASK_WQE_MODE = 0x1,
 };
 
 struct bnxt_re_dv_qp_init_attr {
@@ -174,6 +186,7 @@ struct bnxt_re_dv_qp_init_attr {
 	uint32_t rq_slots;	/* rq length in slots */
 	uint32_t rq_wqe_sz;     /* rq wqe size */
 	uint64_t comp_mask;	/* compatibility mask for future updates */
+	enum bnxt_re_dv_wqe_mode wqe_mode;
 };
 
 struct bnxt_re_dv_qp_mem_info {
@@ -189,13 +202,14 @@ struct bnxt_re_dv_qp_mem_info {
 	uint32_t rq_slots;      /* rq length in slots */
 	uint32_t rq_wqe_sz;     /* rq wqe size */
 	uint64_t comp_mask;     /* compatibility bit mask */
+	enum bnxt_re_dv_wqe_mode wqe_mode;
 };
 
 void *bnxt_re_dv_umem_reg(struct ibv_context *ibvctx,
 			  struct bnxt_re_dv_umem_reg_attr *in);
 int bnxt_re_dv_umem_dereg(void *umem_handle);
 struct ibv_cq *bnxt_re_dv_create_cq(struct ibv_context *ibvctx,
-			   struct bnxt_re_dv_cq_init_attr *cq_attr);
+				    struct bnxt_re_dv_cq_init_attr *cq_attr);
 int bnxt_re_dv_destroy_cq(struct ibv_cq *ibv_cq);
 struct ibv_qp *bnxt_re_dv_create_qp(struct ibv_pd *pd,
 				    struct bnxt_re_dv_qp_init_attr *qp_attr);

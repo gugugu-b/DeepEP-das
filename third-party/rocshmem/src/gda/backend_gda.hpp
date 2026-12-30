@@ -176,7 +176,7 @@ class GDABackend : public Backend {
    * XSC（MS200s）不支持：atomic add/set 被退化为 RDMA WRITE（写值），
    * 上层需要把「发增量」改为「发累计值」。provider 在运行时选定，同一份二进制可编入多个 provider。
    */
-  bool has_rdma_atomic() const { return gda_provider != GDAProvider::XSC; }
+  bool has_rdma_atomic() const { return gda_provider != GDAProvider::XSC && gda_provider != GDAProvider::BNXT; }
 
   /**
    * @copydoc Backend::Backend(unsigned)

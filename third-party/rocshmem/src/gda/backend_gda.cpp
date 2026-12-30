@@ -786,7 +786,7 @@ void GDABackend::cleanup_ibv() {
       err = bnxt_re_dv.umem_dereg(bnxt_qps[i].attr.sq_umem_handle);
       CHECK_ZERO(err, "bnxt_re_dv_umem_dereg (SQ)");
 
-      CHECK_HIP(hipFree(bnxt_qps[i].sq_buf));
+      CHECK_HIP(hipHostFree(reinterpret_cast<void*>(bnxt_qps[i].mem_info.sq_va)));
       CHECK_HIP(hipFree(bnxt_qps[i].rq_buf));
 
       err = bnxt_re_dv.destroy_cq(bnxt_scqs[i].cq);
@@ -1300,7 +1300,7 @@ void GDABackend::modify_qps_init_to_rtr() {
   if (use_grh) {
     attr.ah_attr.grh.sgid_index = gid_index;
     attr.ah_attr.is_global      = 1;
-    attr.ah_attr.grh.hop_limit  = 1;
+    attr.ah_attr.grh.hop_limit  = gda_provider == GDAProvider::BNXT ? 64 : 1;
     attr.ah_attr.grh.traffic_class = envvar::gda::traffic_class;
   }
 

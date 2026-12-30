@@ -139,8 +139,8 @@ __device__ void GDAContext::amo_add_dp_thread(void *dst, T value, int qp_idx, in
 
 template <typename T>
 __device__ void GDAContext::amo_set(void *dst, T value, int pe) {
-#if defined(GDA_XSC)
-  if (gda_provider_ == GDAProvider::XSC) {
+#if defined(GDA_XSC) || defined(GDA_BNXT)
+  if (gda_provider_ == GDAProvider::XSC || gda_provider_ == GDAProvider::BNXT) {
     /*
      * MS200s 不支持 CAS，amo_swap 的 CAS 循环不可用。set 不需要旧值，
      * 直接用 8B RDMA WRITE inline 写值（xsc_post_wqe_amo）。

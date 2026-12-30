@@ -34,8 +34,6 @@ for arg in sys.argv:
 sys.argv = other
 
 def get_version_add(sha: Optional[str] = None) -> str:
-    command = "git config --global --add safe.directory " + pwd
-    result = subprocess.run(command, shell=True, capture_output=False, text=True)
     deepep_root = os.path.dirname(os.path.abspath(__file__))
     add_version_path = os.path.join(os.path.join(deepep_root, "deep_ep"), "version.py")
     major, minor = torch.__version__.split('.')[:2]
@@ -54,8 +52,11 @@ def get_version_add(sha: Optional[str] = None) -> str:
         rocm_version_path = os.path.join(rocm_path, '.info', "rocm_version")
         with open(rocm_version_path, 'r',encoding='utf-8') as file:
             lines = file.readlines()
-        rocm_version=lines[0].replace(".", "")
+        rocm_version=lines[0].strip().replace(".", "")
         version += ".dtk" + rocm_version
+
+    if os.getenv("DEEPEP_BNXT_TAILHASH") == "1":
+        version += ".torch" + torch.__version__.split("+")[0].replace(".", "") + ".bnxt.tailhash"
 
     new_version_content = f"""
 try:
