@@ -64,6 +64,16 @@ void SharedMemoryAllocator::close_mem_handle(void *ptr) const {
 
 namespace deep_ep {
 
+// Opt in only for callers which serialize use of this Buffer on one compute
+// stream and consume any outstanding asynchronous event before reusing it.
+static bool sync_on_caller() {
+    static const bool enabled = [] {
+        const auto* flag = std::getenv("DEEPEP_SYNC_ON_CALLER");
+        return flag && std::string(flag) == "1";
+    }();
+    return enabled;
+}
+
 LayeredDevelopRuntimeConfig LayeredDevelopRuntimeConfig::from_environment() {
     const auto read_bool = [](const char* name) {
         const char* raw = std::getenv(name);
@@ -493,6 +503,12 @@ void Buffer::sync(const std::vector<int>                                &device_
                     nvl_buffer_ptrs[hdp_offset + i] = internode::ptr_hdp(rdma_buffer_ptr_hdp, peer_rank);
                 }
             }
+            all_local_peers = num_ranks == 8 && layered_nvl_peers == 8;
+            for (int i = 0; all_local_peers && i < num_ranks; ++i)
+                all_local_peers = nvl_buffer_ptrs[i] != nullptr;
+            const char* reuse_grid = std::getenv("DEEPEP_REUSE_GRID");
+            if (sync_on_caller() && reuse_grid && std::string(reuse_grid) == "1")
+                sync_grid_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
             CUDA_CHECK(hipMalloc(reinterpret_cast<void**>(&nvl_buffer_ptrs_gpu),
                                  sizeof(void*) * 2 * NUM_MAX_MNNVL_PEERS));
             CUDA_CHECK(hipMemcpy(nvl_buffer_ptrs_gpu, nvl_buffer_ptrs,
@@ -886,16 +902,18 @@ Buffer::intranode_dispatch(
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
     auto compute_stream = get_current_torch_stream();
+    const bool direct = !async && !allocate_on_comm_stream && !previous_event && sync_on_caller();
+    const auto op_stream = direct ? compute_stream : comm_stream;
     if (allocate_on_comm_stream) {
         EP_HOST_ASSERT(previous_event.has_value() and async);
-        set_current_torch_stream(comm_stream);
+        set_current_torch_stream(op_stream);
     }
 
     // Wait previous tasks to be finished
     if (previous_event.has_value()) {
-        stream_wait(comm_stream, previous_event.value());
-    } else {
-        stream_wait(comm_stream, compute_stream);
+        stream_wait(op_stream, previous_event.value());
+    } else if (!direct) {
+        stream_wait(op_stream, compute_stream);
     }
 
     // Set up the expert-major destination; notify_dispatch seeds `scatter_counters` with each
@@ -951,7 +969,7 @@ Buffer::intranode_dispatch(
         // Copy rank prefix matrix and clean flags
         intranode::cached_notify_dispatch(
             rank_prefix_matrix.data_ptr<int>(), num_memset_int, buffer_ptrs_gpu,
-            barrier_signal_ptrs_gpu, rank, num_ranks, comm_stream);
+            barrier_signal_ptrs_gpu, rank, num_ranks, op_stream);
     } else {
         rank_prefix_matrix =
             torch::empty({num_ranks, num_ranks},
@@ -976,7 +994,7 @@ Buffer::intranode_dispatch(
             num_recv_tokens_per_expert.data_ptr<int64_t>(), num_experts, num_tokens,
             is_token_in_rank.data_ptr<bool>(), channel_prefix_matrix.data_ptr<int>(),
             rank_prefix_matrix.data_ptr<int>(), num_memset_int, expert_alignment, buffer_ptrs_gpu,
-            barrier_signal_ptrs_gpu, rank, comm_stream, num_channels, scatter_counters_ptr,
+            barrier_signal_ptrs_gpu, rank, op_stream, num_channels, scatter_counters_ptr,
             scatter_limits_ptr, scatter_stats_ptr,
             drop_on_overflow ? static_cast<int>(scatter_x->size(0)) : 0,
             scatter_m_indices_ptr, scatter_m_indices_len);
@@ -1058,12 +1076,12 @@ Buffer::intranode_dispatch(
                                scatter_output_index->data_ptr() != was_index or
                                (num_scales > 0 and scatter_x_scales->data_ptr() != was_scale);
             if (allocate_on_comm_stream)
-                set_current_torch_stream(comm_stream);
+                set_current_torch_stream(op_stream);
             // resize_ may enqueue a preserving copy on the compute stream after
             // dispatch's initial stream dependency. Fence that copy before the
             // receive kernel writes the new storage, regardless of allocation mode.
-            if (fresh)
-                stream_wait(comm_stream, compute_stream);
+            if (fresh && !direct)
+                stream_wait(op_stream, compute_stream);
         }
         if (num_worst_tokens == 0 and not cached_mode and scatter_m_indices.has_value()) {
             // The notification already returned the exact padded counts. Initialize
@@ -1071,7 +1089,7 @@ Buffer::intranode_dispatch(
             scatter_m_indices_ptr = scatter_m_indices->data_ptr<int>();
             if (scatter_m_indices->numel() > 0)
                 CUDA_CHECK(hipMemsetAsync(scatter_m_indices_ptr, 0xff,
-                                         scatter_m_indices->numel() * sizeof(int), comm_stream));
+                                         scatter_m_indices->numel() * sizeof(int), op_stream));
         }
         scatter_x_ptr            = scatter_x->data_ptr();
         scatter_rows             = static_cast<int>(scatter_x->size(0));
@@ -1087,7 +1105,7 @@ Buffer::intranode_dispatch(
                                         : static_cast<int64_t>(scatter_x->size(0));
             if (cleared > 0)
                 CUDA_CHECK(hipMemsetAsync(scatter_topk_weights_ptr, 0,
-                                          cleared * sizeof(float), comm_stream));
+                                          cleared * sizeof(float), op_stream));
         }
     }
 
@@ -1147,25 +1165,25 @@ Buffer::intranode_dispatch(
         is_token_in_rank.data_ptr<bool>(), channel_prefix_matrix.data_ptr<int>(), num_tokens,
         num_worst_tokens, static_cast<int>(hidden * recv_x.element_size() / sizeof(int4)), num_topk,
         num_experts, num_scales, scale_token_stride, scale_hidden_stride, buffer_ptrs_gpu, rank,
-        num_ranks, comm_stream, config.num_sms, config.num_max_nvl_chunked_send_tokens,
+        num_ranks, op_stream, config.num_sms, config.num_max_nvl_chunked_send_tokens,
         config.num_max_nvl_chunked_recv_tokens, scatter_x_ptr, scatter_rows, scatter_x_scales_ptr,
         scatter_topk_weights_ptr, scatter_output_index_ptr, scatter_m_indices_ptr,
         scatter_counters_ptr, scatter_limits_ptr, scatter_topk);
 
     // Allocated here but consumed on the comm stream; record before it goes out of scope.
     if (scatter_x.has_value() and not cached_mode) {
-        scatter_counters.record_stream(comm_stream);
+        scatter_counters.record_stream(op_stream);
         if (drop_on_overflow)
-            scatter_limits.record_stream(comm_stream);
+            scatter_limits.record_stream(op_stream);
     }
 
     // Wait streams
     std::optional<EventHandle> event;
     if (async) {
-        event = EventHandle(comm_stream);
+        event = EventHandle(op_stream);
         for (auto &t : {x, is_token_in_rank, rank_prefix_matrix, channel_prefix_matrix, recv_x,
                         recv_src_idx, recv_channel_prefix_matrix, send_head}) {
-            t.record_stream(comm_stream);
+            t.record_stream(op_stream);
             if (allocate_on_comm_stream)
                 t.record_stream(compute_stream);
         }
@@ -1174,12 +1192,12 @@ Buffer::intranode_dispatch(
               cached_channel_prefix_matrix, cached_rank_prefix_matrix, recv_topk_idx,
               recv_topk_weights, recv_x_scales, scatter_x, scatter_x_scales, scatter_output_index,
               scatter_m_indices, scatter_stats, scatter_topk_weights}) {
-            to.has_value() ? to->record_stream(comm_stream) : void();
+            to.has_value() ? to->record_stream(op_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();
         }
-    } else {
-        stream_wait(compute_stream, comm_stream);
+    } else if (!direct) {
+        stream_wait(compute_stream, op_stream);
     }
 
     // Switch back compute stream
@@ -1334,16 +1352,18 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
     auto compute_stream = get_current_torch_stream();
+    const bool direct = !async && !allocate_on_comm_stream && !previous_event && sync_on_caller();
+    const auto op_stream = direct ? compute_stream : comm_stream;
     if (allocate_on_comm_stream) {
         EP_HOST_ASSERT(previous_event.has_value() and async);
-        set_current_torch_stream(comm_stream);
+        set_current_torch_stream(op_stream);
     }
 
     // Wait previous tasks to be finished
     if (previous_event.has_value()) {
-        stream_wait(comm_stream, previous_event.value());
-    } else {
-        stream_wait(comm_stream, compute_stream);
+        stream_wait(op_stream, previous_event.value());
+    } else if (!direct) {
+        stream_wait(op_stream, compute_stream);
     }
 
     // Allocate recv_topk_weights if needed.
@@ -1367,7 +1387,7 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
                                               : intranode::cached_notify_combine;
     cached_notify_combine_launcher(
         buffer_ptrs_gpu, send_head.data_ptr<int>(), num_channels, num_recv_tokens,
-        num_channels * num_ranks * 2, barrier_signal_ptrs_gpu, rank, num_ranks, comm_stream);
+        num_channels * num_ranks * 2, barrier_signal_ptrs_gpu, rank, num_ranks, op_stream);
 
     // Assign bias pointers
     auto  bias_opts    = std::vector<std::optional<torch::Tensor>>({bias_0, bias_1});
@@ -1403,7 +1423,7 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
             static_cast<int>(x.size(0)), bias_ptrs[0], bias_ptrs[1], src_idx.data_ptr<int>(),
             rank_prefix_matrix.data_ptr<int>(), send_head.data_ptr<int>(), num_recv_tokens,
             static_cast<int>(num_slots), hidden, buffer_ptrs_gpu, barrier_signal_ptrs_gpu, rank,
-            num_ranks, comm_stream, gather_index->data_ptr<int>(),
+            num_ranks, op_stream, gather_index->data_ptr<int>(),
             gather_topk_ids->data_ptr<int64_t>(), gather_weights->data_ptr<float>(),
             gather_topk, topk_weights_ptr, recv_topk_weights_ptr, num_topk);
     } else {
@@ -1415,7 +1435,7 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
             recv_topk_weights_ptr, x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
             src_idx.data_ptr<int>(), rank_prefix_matrix.data_ptr<int>(),
             channel_prefix_matrix.data_ptr<int>(), send_head.data_ptr<int>(), num_tokens,
-            num_recv_tokens, hidden, num_topk, buffer_ptrs_gpu, rank, num_ranks, comm_stream,
+            num_recv_tokens, hidden, num_topk, buffer_ptrs_gpu, rank, num_ranks, op_stream,
             config.num_sms, config.num_max_nvl_chunked_send_tokens,
             config.num_max_nvl_chunked_recv_tokens);
     }
@@ -1423,20 +1443,20 @@ Buffer::intranode_combine(const torch::Tensor &x, const std::optional<torch::Ten
     // Wait streams
     std::optional<EventHandle> event;
     if (async) {
-        event = EventHandle(comm_stream);
+        event = EventHandle(op_stream);
         for (auto &t : {x, src_idx, send_head, rank_prefix_matrix, channel_prefix_matrix, recv_x}) {
-            t.record_stream(comm_stream);
+            t.record_stream(op_stream);
             if (allocate_on_comm_stream)
                 t.record_stream(compute_stream);
         }
         for (auto &to : {topk_weights, recv_topk_weights, bias_0, bias_1, gather_index,
                          gather_topk_ids, gather_weights, out, out_topk_weights}) {
-            to.has_value() ? to->record_stream(comm_stream) : void();
+            to.has_value() ? to->record_stream(op_stream) : void();
             if (allocate_on_comm_stream)
                 to.has_value() ? to->record_stream(compute_stream) : void();
         }
-    } else {
-        stream_wait(compute_stream, comm_stream);
+    } else if (!direct) {
+        stream_wait(compute_stream, op_stream);
     }
 
     // Switch back compute stream
@@ -2020,13 +2040,19 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
     auto buffer = layout.buffers[buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
 
-    auto global_atomic_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+    const bool reusable = sync_grid_counter.defined() && !async && !return_recv_hook &&
+                          !resolve_layered_develop_route(low_latency_route_mode, layered_develop_runtime_config).enabled;
+    auto global_atomic_counter = reusable ? sync_grid_counter :
+        torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
 
     // Wait previous tasks to be finished
     // NOTES: the hook mode will always use the default stream
-    auto launch_stream = return_recv_hook ? compute_stream : comm_stream;
-    if (not return_recv_hook)
+    const bool direct = return_recv_hook || (!async && sync_on_caller());
+    auto launch_stream = direct ? compute_stream : comm_stream;
+    if (!direct)
         stream_wait(launch_stream, compute_stream);
+    if (async)
+        global_atomic_counter.record_stream(launch_stream);
 
     // Allocate packed tensors
     auto packed_recv_x_dtype = torch::kBFloat16;
@@ -2111,6 +2137,9 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         node_tokens = torch::empty({layered_num_nodes}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         node_tokens_ptr = node_tokens->data_ptr<int>();
 
+        // Private temporaries are not part of the Python event handle.
+        if (async)
+            recv_token_unique_map->record_stream(launch_stream);
         // Kernel launch
         auto next_clean_meta = next_buffer.clean_meta();
         auto next_clean_node_meta = next_buffer.clean_node_meta();
@@ -2137,7 +2166,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             std::optional<EventHandle> event;
             if (async)
                 event = EventHandle(launch_stream);
-            else
+            else if (!direct)
                 stream_wait(compute_stream, launch_stream);
             return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_weights_info,
                     recv_token_unique_counter, recv_token_meta, node_topk_froward_rank_mask, node_tokens,
@@ -2151,7 +2180,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                 packed_recv_src_info.data_ptr<int64_t>(), packed_recv_weights_info_ptr, packed_recv_layout_range.data_ptr<int64_t>(),
                                 packed_recv_count.data_ptr<int>(),
                                 global_atomic_counter.data_ptr<int>(),
-                                recv_token_unique_map_ptr,      // [num_ranks * num_max_dispatch_tokens_per_rank], init=-1
+                                recv_token_unique_map->data_ptr<int>(),  // keep storage alive across the receive hook
                                 recv_token_unique_counter_ptr,  // [1], init=0，
                                 recv_token_meta_ptr,        // [num_ranks * num_max_dispatch_tokens_per_rank]
                                 buffer.dispatch_rdma_recv_data_buffer, buffer.dispatch_rdma_recv_count_buffer, buffer.dispatch_rdma_node_recv_flag_buffer,
@@ -2174,7 +2203,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             // NOTES: we must ensure the all tensors will not be deallocated before the stream-wait happens,
             // so in Python API, we must wrap all tensors into the event handle.
             event = EventHandle(launch_stream);
-        } else if (not return_recv_hook) {
+        } else if (!direct) {
             stream_wait(compute_stream, launch_stream);
         }
 
@@ -2199,7 +2228,8 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                 num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                 num_topk, num_experts, rank, num_ranks,
                 quant_type, quant_group_size, fp8_round_scale,
-                workspace, num_device_sms, launch_stream, phases);
+                workspace, num_device_sms, launch_stream, phases,
+                all_local_peers ? nvl_buffer_ptrs_gpu : nullptr);
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
 
@@ -2209,7 +2239,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
             // NOTES: we must ensure the all tensors will not be deallocated before the stream-wait happens,
             // so in Python API, we must wrap all tensors into the event handle.
             event = EventHandle(launch_stream);
-        } else if (not return_recv_hook) {
+        } else if (!direct) {
             stream_wait(compute_stream, launch_stream);
         }
 
@@ -2292,7 +2322,10 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
 
     auto hidden = static_cast<int>(x.size(2));
     auto num_local_experts = num_experts / num_ranks, num_topk = static_cast<int>(topk_weights.size(1));
-    auto global_atomic_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+    const bool reusable = sync_grid_counter.defined() && !async && !return_recv_hook &&
+                          !resolve_layered_develop_route(low_latency_route_mode, layered_develop_runtime_config).enabled;
+    auto global_atomic_counter = reusable ? sync_grid_counter :
+        torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
     auto atomic_counter_per_node = std::optional<torch::Tensor>();
     int* atomic_counter_per_node_ptr = nullptr;
 
@@ -2306,10 +2339,13 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     // Wait previous tasks to be finished
     // NOTES: the hook mode will always use the default stream
     auto compute_stream = get_current_torch_stream();
-    auto launch_stream = return_recv_hook ? compute_stream : comm_stream;
+    const bool direct = return_recv_hook || (!async && sync_on_caller());
+    auto launch_stream = direct ? compute_stream : comm_stream;
     EP_HOST_ASSERT(not (async and return_recv_hook));
-    if (not return_recv_hook)
+    if (!direct)
         stream_wait(launch_stream, compute_stream);
+    if (async)
+        global_atomic_counter.record_stream(launch_stream);
 
     // Allocate output tensor
     torch::Tensor combined_x;
@@ -2328,6 +2364,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     if (enable_ll_layered_opt && num_combined_tokens >= ll_layered_opt_token_nums_threshold) {
         atomic_counter_per_node = torch::empty({num_ranks / layered_nvl_peers}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         atomic_counter_per_node_ptr = atomic_counter_per_node->data_ptr<int>();
+        if (async)
+            atomic_counter_per_node->record_stream(launch_stream);
 
         const auto layered_develop_route = resolve_layered_develop_route(
             low_latency_route_mode, layered_develop_runtime_config);
@@ -2354,7 +2392,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
             std::optional<EventHandle> event;
             if (async)
                 event = EventHandle(launch_stream);
-            else
+            else if (!direct)
                 stream_wait(compute_stream, launch_stream);
             return {combined_x, event, std::nullopt};
         }
@@ -2369,7 +2407,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                                   buffer.combine_rdma_send_buffer,
                                   x.data_ptr(), topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), node_topk_froward_rank_mask->data_ptr<uint64_t>(), node_tokens->data_ptr<int>(),
                                   src_info.data_ptr<int64_t>(), weight_info->data_ptr<float>(), token_unique_counter->data_ptr<int>(), token_meta->data_ptr<int64_t>(), layout_range.data_ptr<int64_t>(),
-                                  global_atomic_counter.data_ptr<int>(), atomic_counter_per_node_ptr,
+                                  global_atomic_counter.data_ptr<int>(), atomic_counter_per_node->data_ptr<int>(),
                                   next_clean_meta.first, next_clean_meta.second, next_clean_node_meta.first, next_clean_node_meta.second,
                                   num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                   num_topk, num_experts, rank, num_ranks, curr_xdp_reg,
@@ -2386,7 +2424,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
             // NOTES: we must ensure the all tensors will not be deallocated before the stream-wait happens,
             // so in Python API, we must wrap all tensors into the event handle.
             event = EventHandle(launch_stream);
-        } else if (not return_recv_hook) {
+        } else if (!direct) {
             stream_wait(compute_stream, launch_stream);
         }
 
@@ -2411,7 +2449,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                 num_topk, num_experts, rank, num_ranks,
                 use_logfmt,
                 workspace, num_device_sms, launch_stream,
-                phases, zero_copy);
+                phases, zero_copy, all_local_peers ? nvl_buffer_ptrs_gpu : nullptr);
         };
         launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
 
@@ -2421,7 +2459,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
             // NOTES: we must ensure the all tensors will not be deallocated before the stream-wait happens,
             // so in Python API, we must wrap all tensors into the event handle.
             event = EventHandle(launch_stream);
-        } else if (not return_recv_hook) {
+        } else if (!direct) {
             stream_wait(compute_stream, launch_stream);
         }
 
@@ -2460,7 +2498,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
             // NOTES: we must ensure the all tensors will not be deallocated before the stream-wait happens,
             // so in Python API, we must wrap all tensors into the event handle.
             event = EventHandle(launch_stream);
-        } else if (not return_recv_hook) {
+        } else if (!direct) {
             stream_wait(compute_stream, launch_stream);
         }
 

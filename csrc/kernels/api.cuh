@@ -231,7 +231,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
                 int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
                 int num_topk, int num_experts, int rank, int num_ranks,
                 int quant_type, int group_size, bool fp8_round_scale,
-                void* workspace, int num_device_sms, hipStream_t stream, int phases);
+                void* workspace, int num_device_sms, hipStream_t stream, int phases, void** local_bases);
 void dispatch_ll_layered_opt(void* packed_recv_x, void* packed_recv_x_scales,
               int64_t* packed_recv_src_info, float* packed_recv_weight_info, int64_t* packed_recv_layout_range,
               int* packed_recv_count,
@@ -277,7 +277,7 @@ void combine(void* combined_x,
                 int num_topk, int num_experts, int rank, int num_ranks,
                 bool use_logfmt,
                 void* workspace, int num_device_sms, hipStream_t stream,
-                int phases, bool zero_copy);
+                int phases, bool zero_copy, void** local_bases);
 
 void combine_sbo(void* combined_x,
                 void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,

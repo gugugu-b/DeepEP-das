@@ -152,6 +152,8 @@ private:
 
     // Workspace
     void *workspace = nullptr;
+    torch::Tensor sync_grid_counter;
+    bool all_local_peers = false;
     torch::Tensor layout_scratch;
     c10::StreamId layout_stream = 0;
     unsigned long long layout_capture_id = 0;

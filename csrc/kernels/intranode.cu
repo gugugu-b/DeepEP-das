@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "buffer.cuh"
+#include <cstdlib>
 #include "configs.cuh"
 #include "hip/hip_runtime.h"
 #include "launch.cuh"
@@ -10,6 +11,15 @@
 namespace deep_ep {
 
 namespace intranode {
+
+static bool intra_specialization_enabled() {
+    static const bool enabled = [] {
+        const char* flag = std::getenv("DEEPEP_INTRA_SPECIALIZE");
+        return flag && flag[0] == '1' && !flag[1];
+    }();
+    return enabled;
+}
+
 
 template <int kNumRanks, int kNumThreads>
 __global__ void
@@ -281,7 +291,7 @@ void cached_notify_dispatch(const int *rank_prefix_matrix, int num_memset_int, v
 #undef CACHED_NOTIFY_DISPATCH_LAUNCH_CASE
 }
 
-template <int kNumRanks, int kNumThreads, bool kSuperNode>
+template <int kNumRanks, int kNumThreads, bool kSuperNode, int kFastWidth = 0>
 __global__ void __launch_bounds__(kNumThreads, 1)
     dispatch(int4 *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *recv_topk_idx,
              float *recv_topk_weights, int *recv_channel_offset, int *send_head, const int4 *x,
@@ -300,6 +310,15 @@ __global__ void __launch_bounds__(kNumThreads, 1)
              // Non-null `scatter_limits`: drop_on_overflow. Each local expert's routes may only
              // claim rows below its exclusive limit; a route that finds no room is dropped.
              int *scatter_limits, int scatter_topk) {
+    if constexpr (kFastWidth != 0) {
+        hidden_int4 = kFastWidth;
+        num_topk = 0;
+        num_scales = kFastWidth == 448 ? 56 : 0;
+        scatter_x = nullptr;
+        scatter_limits = nullptr;
+        topk_idx = nullptr;
+        topk_weights = nullptr;
+    }
     const auto num_sms = static_cast<int>(gridDim.x), sm_id = static_cast<int>(blockIdx.x);
     constexpr int kGroupSize = kSuperNode ? (kNumRanks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
     EP_STATIC_ASSERT(kNumThreads % kNumRanks == 0 and (kNumThreads / kNumRanks) % kGroupSize == 0,
@@ -407,7 +426,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             // Check destination queue emptiness, or wait a buffer to be released (rare cases)
             // NOTES: the head index received by different warps may not be the same
             auto start_time = clock64();
-            while (lane_id == 0) {
+            // One channel can receive at most ceil(tokens / channels) rows from a peer.
+            // A non-wrapping queue never waits for the receiver to release slots.
+            while (kFastWidth == 0 && lane_id == 0) {
                 // NOTES: we only consider the worst case, because counting the real numbers are
                 // time-consuming
                 int num_used_slots =
@@ -442,7 +463,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                 }
 
                 // Get an empty slot
-                int dst_slot_idx = (cached_channel_tail_idx++) % num_recv_buffer_tokens;
+                int dst_slot_idx = cached_channel_tail_idx++;
+                if constexpr (!kFastWidth)
+                    dst_slot_idx %= num_recv_buffer_tokens;
                 if (cached_channel_tail_idx % num_send_warps_per_rank == send_warp_id_in_rank) {
                     // Copy data
                     auto shifted_channel_x_buffers =
@@ -583,7 +606,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                 for (int chunk_idx = recv_warp_id_in_rank; chunk_idx < num_recv_tokens;
                      chunk_idx += num_recv_warps_per_rank) {
                     int token_idx_in_buffer =
-                        (cached_channel_head_idx + chunk_idx) % num_recv_buffer_tokens;
+                        kFastWidth ? cached_channel_head_idx + chunk_idx :
+                                     (cached_channel_head_idx + chunk_idx) % num_recv_buffer_tokens;
                     auto shifted_buffer_x_int4 =
                         channel_x_buffers.buffer() + token_idx_in_buffer * hidden_int4;
                     auto shifted_recv_x_int4 =
@@ -865,7 +889,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             total_offset += num_recv_tokens;
             peer_barrier.template arrive_and_wait<kGroupSize>(responsible_rank,
                                                               num_recv_warps_per_rank);
-            if (recv_warp_id_in_rank == num_recv_warps_per_rank - 1 and lane_id == 0)
+            if (!kFastWidth && recv_warp_id_in_rank == num_recv_warps_per_rank - 1 and lane_id == 0)
                 st_relaxed_sys_global(channel_head_idx.buffer(), cached_channel_head_idx);
 
             // Exit
@@ -905,8 +929,19 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, int64_t *re
 
 #define DISPATCH_LAUNCH_CASE(ranks)                                                                \
     {                                                                                              \
+        auto kernel = dispatch<ranks, kNumThreads, false>; \
+        if constexpr (ranks == 8) { \
+            if (!scatter_x && !topk_idx && !topk_weights && num_topk == 0 && !scatter_limits && \
+                static_cast<int64_t>(num_recv_buffer_tokens) * (num_sms / 2) >= num_tokens && \
+                intra_specialization_enabled()) { \
+                if (hidden_int4 == 448 && num_scales == 56) \
+                    kernel = dispatch<8, kNumThreads, false, 448>; \
+                if (hidden_int4 == 896 && num_scales == 0) \
+                    kernel = dispatch<8, kNumThreads, false, 896>; \
+            } \
+        } \
         LAUNCH_KERNEL_NON_COOPERATIVE(                                                             \
-            &cfg, dispatch<ranks, kNumThreads, false>, reinterpret_cast<int4 *>(recv_x),          \
+            &cfg, kernel, reinterpret_cast<int4 *>(recv_x),          \
             recv_x_scales,                                                                         \
             recv_src_idx, recv_topk_idx, recv_topk_weights, recv_channel_offset, send_head,        \
             reinterpret_cast<const int4 *>(x), x_scales, topk_idx, topk_weights, is_token_in_rank, \
@@ -1125,13 +1160,19 @@ fused_gather_store(int4 *dst, const int4 *x_int4, int hidden_int4, int gather_to
     }
 }
 
-template <typename dtype_t, int kNumRanks, int kNumThreads, bool kSuperNode>
+template <typename dtype_t, int kNumRanks, int kNumThreads, bool kSuperNode, bool kFast = false>
 __global__ void __launch_bounds__(kNumThreads, 1)
     combine(dtype_t *recv_x, float *recv_topk_weights, const dtype_t *x, const float *topk_weights,
             const dtype_t *bias_0, const dtype_t *bias_1, const int *src_idx,
             const int *rank_prefix_matrix, const int *channel_prefix_matrix, int *send_head,
             int num_tokens, int num_recv_tokens, int hidden, int num_topk, void **buffer_ptrs,
             int rank, int num_max_send_tokens, int num_recv_buffer_tokens) {
+    if constexpr (kFast) {
+        hidden = 7168;
+        num_topk = 0;
+        topk_weights = nullptr;
+        bias_0 = bias_1 = nullptr;
+    }
     const auto num_sms   = static_cast<int>(gridDim.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
     constexpr int kSendWarpSize = kSuperNode ? (kNumRanks == 40 ? 16 : kEmulatedWarpSize) : kWarpSize;
@@ -1214,7 +1255,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
             auto start_time = wall_clock64();
             int  num_round_tokens =
                 min(num_max_send_tokens, token_end_idx - static_cast<int>(token_idx));
-            while (lane_id == 0) {
+            while (!kFast && lane_id == 0) {
                 // NOTES: we only consider the worst case, because counting the real numbers are
                 // time-consuming
                 int num_used_slots =
@@ -1236,7 +1277,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 #pragma unroll
             for (int i = send_warp_id_in_rank; i < num_round_tokens; i += num_send_warps_per_rank) {
                 // Get an empty slot
-                int dst_slot_idx = (current_channel_tail_idx + i) % num_recv_buffer_tokens;
+                int dst_slot_idx = current_channel_tail_idx + i;
+                if constexpr (!kFast)
+                    dst_slot_idx %= num_recv_buffer_tokens;
 
                 // Copy data
                 auto shifted_x_buffers = channel_x_buffers.buffer() + dst_slot_idx * hidden_int4;
@@ -1314,6 +1357,8 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                 // Update queue tail
                 channel_tail_idx[lane_id] = ld_relaxed_sys_global(channel_tail_idx_ptr);
 
+                if constexpr (kFast)
+                    continue;
                 // Update minimum head
                 int min_head = std::numeric_limits<int>::max();
 #pragma unroll
@@ -1390,7 +1435,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 #pragma unroll
                 for (int i = 0; i < kNumRanks; ++i) {
                     auto expected_head_i = __shfl(expected_head, i);
-                    if (expected_head_i >= 0) {
+                    if constexpr (kFast) {
+                        slot_indices[i] = expected_head_i;
+                    } else if (expected_head_i >= 0) {
                         slot_indices[num_topk_ranks] = expected_head_i % num_recv_buffer_tokens;
                         topk_ranks[num_topk_ranks++] = i;
                     }
@@ -1415,8 +1462,10 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                         values[j] = static_cast<float>(bias_0_values[j]) +
                                     static_cast<float>(bias_1_values[j]);
 #pragma unroll
-                    for (int j = 0; j < num_topk_ranks; ++j) {
-                        int4 recv_value = __ldg(channel_x_buffers[topk_ranks[j]].buffer() +
+                    for (int j = 0; j < (kFast ? kNumRanks : num_topk_ranks); ++j) {
+                        if (kFast && slot_indices[j] < 0)
+                            continue;
+                        int4 recv_value = __ldg(channel_x_buffers[kFast ? j : topk_ranks[j]].buffer() +
                                                 slot_indices[j] * hidden_int4 + i);
                         const dtype_t *recv_dtypes = reinterpret_cast<const dtype_t *>(&recv_value);
 
@@ -1445,7 +1494,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
                     recv_topk_weights[token_idx * num_topk + lane_id] = value;
                 }
                 // Update head
-                if (lane_id < kNumRanks)
+                if (!kFast && lane_id < kNumRanks)
                     warp_channel_head_idx[recv_warp_id][lane_id] =
                         (expected_head < 0) ? -expected_head - 1 : expected_head + 1;
             }
@@ -1681,8 +1730,15 @@ void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const voi
 
 #define COMBINE_LAUNCH_CASE(dtype, ranks)                                                          \
     {                                                                                              \
+        auto kernel = combine<dtype, ranks, kNumThreads, false>; \
+        if constexpr (ranks == 8) { \
+            if (!bias_0 && !bias_1 && !topk_weights && num_topk == 0 && hidden == 7168 && \
+                static_cast<int64_t>(num_recv_buffer_tokens) * (num_sms / 2) >= num_recv_tokens && \
+                intra_specialization_enabled()) \
+                kernel = combine<dtype, 8, kNumThreads, false, true>; \
+        } \
         LAUNCH_KERNEL_NON_COOPERATIVE(                                                             \
-            &cfg, combine<dtype, ranks, kNumThreads, false>, reinterpret_cast<dtype *>(recv_x),    \
+            &cfg, kernel, reinterpret_cast<dtype *>(recv_x),    \
             recv_topk_weights, reinterpret_cast<const dtype *>(x), topk_weights,                   \
             reinterpret_cast<const dtype *>(bias_0), reinterpret_cast<const dtype *>(bias_1),      \
             src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head, num_tokens,             \
