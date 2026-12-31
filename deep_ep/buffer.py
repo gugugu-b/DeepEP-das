@@ -18,6 +18,16 @@ from .low_latency_calibration import (
 
 from .utils import EventOverlap, check_nvlink_connections, _get_rocshmem_heap_size, _get_env_bool, _get_env_int
 
+
+def _use_bnxt_ep16(num_ranks: int, num_sms: int) -> bool:
+    # The ring layout must be identical across ranks, including ragged batches.
+    return (num_ranks == 16 and num_sms == 24
+            and os.getenv("ROCSHMEM_BACKEND") == "gda"
+            and os.getenv("ROCSHMEM_GDA_PROVIDER") == "bnxt"
+            and not _get_env_bool("DEEP_EP_NORMAL_MNVL", False)
+            and _get_env_bool("DEEPEP_BNXT_EP16", True))
+
+
 class Buffer:
     """
     The core expert-parallel (EP) communication buffers for Mixture of Experts (MoE) model, which supports:
@@ -391,6 +401,9 @@ class Buffer:
             config: the recommended config.
         """
 
+        if _use_bnxt_ep16(num_ranks, Buffer.num_sms):
+            return Config(Buffer.num_sms, 32, 512, 48, 144)
+
         # TODO: automatically tune
         config_map = {
             2: Config(Buffer.num_sms, 24, 256, 6, 128),
@@ -420,6 +433,9 @@ class Buffer:
         Returns:
             config: the recommended config.
         """
+
+        if _use_bnxt_ep16(num_ranks, Buffer.num_sms):
+            return Config(Buffer.num_sms, 4, 512, 96, 288)
 
         # TODO: automatically tune
         config_map = {

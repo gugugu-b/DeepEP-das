@@ -56,7 +56,7 @@ def get_version_add(sha: Optional[str] = None) -> str:
         version += ".dtk" + rocm_version
 
     if os.getenv("DEEPEP_BNXT_TAILHASH") == "1":
-        version += ".torch" + torch.__version__.split("+")[0].replace(".", "") + ".bnxt.tailhash.r16"
+        version += ".torch" + torch.__version__.split("+")[0].replace(".", "") + ".bnxt.tailhash.r19"
 
     new_version_content = f"""
 try:

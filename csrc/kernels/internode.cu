@@ -642,7 +642,9 @@ dispatch(int4 *recv_x, float *recv_x_scales, int64_t *recv_topk_idx, float *recv
             }
 
             for(int i = lane_id; i < num_scales; i += kWarpSize) {
-                auto value = ld_nc_global(x_scales + token_idx * num_scales + i);
+                // A transposed scale view has token stride 1 and a non-unit group stride.
+                const auto offset = static_cast<int64_t>(token_idx) * scale_token_stride + i * scale_hidden_stride;
+                auto value = ld_nc_global(x_scales + offset);
                 for(int j = 0; j < num_topk_ranks; ++j) {
                     st_na_global(reinterpret_cast<float*>(dst_send_buffers[j]) + i, value);
                 }
@@ -1577,7 +1579,10 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
             combined_nvl_head += num_tokens_prefix * NUM_MAX_NVL_PEERS;
 
             // Iterate over all tokens and combine by chunks
-            for(int token_start_idx = 0; token_start_idx < num_tokens_to_combine; token_start_idx += num_max_rdma_chunked_send_tokens) {
+            // Rotate the barrier slots once per chunk. Token offsets alias the
+            // same slot when the chunk size is a multiple of the ring size.
+            for (int token_start_idx = 0, chunk_idx = 0; token_start_idx < num_tokens_to_combine;
+                 token_start_idx += num_max_rdma_chunked_send_tokens, ++chunk_idx) {
                 // Check destination queue emptiness, or wait a buffer to be released
                 auto token_end_idx      = min(token_start_idx + num_max_rdma_chunked_send_tokens, num_tokens_to_combine);
                 auto num_chunked_tokens = token_end_idx - token_start_idx;
@@ -1597,8 +1602,7 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                         trap();
                     }
                 }
-                // sync_large_warp();
-                sync_large_warp(token_start_idx, 0);
+                sync_large_warp(chunk_idx, 0);
 
                 // Combine and write to the RDMA buffer
                 for(int token_idx = token_start_idx + sub_warp_id; token_idx < token_end_idx; token_idx += kNumWarpsPerForwarder) {
@@ -1640,8 +1644,7 @@ combine(int4 *combined_x, float *combined_topk_weights, const bool *is_combined_
                                         : (forwarder_nvl_head[target_rank][lane_id] = expected_head + 1);
                     }
                 }
-                // sync_large_warp();
-                sync_large_warp(token_start_idx, 1);
+                sync_large_warp(chunk_idx, 1);
 
                 // Issue RDMA send
                 if(sub_warp_id == kNumWarpsPerForwarder - 1) {

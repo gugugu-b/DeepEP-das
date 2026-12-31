@@ -93,8 +93,7 @@ def test_main(args: argparse.Namespace, num_sms: int,
 
     # Config
     rdma_buffer_size, nvl_buffer_size = 128, (720 if num_ranks in (48, 96, 144, 160) else 512)
-    config = deep_ep.Config(num_sms, 8, nvl_buffer_size, 16, rdma_buffer_size)
-    #config = deep_ep.Config(num_sms, 16, nvl_buffer_size, 32, rdma_buffer_size)
+    config = None if args.use_default_config else deep_ep.Config(num_sms, 8, nvl_buffer_size, 16, rdma_buffer_size)
 
     # Test dispatch
     # noinspection PyShadowingNames
@@ -350,6 +349,8 @@ if __name__ == '__main__':
                        help='Number of top-k groups (default: `min(num_nodes, 4)`)')
     parser.add_argument('--num-topk', type=int, default=8,
                        help='Number of top-k experts (default: 8)')
+    parser.add_argument('--use-default-config', action='store_true',
+                        help='Use public dispatch/combine defaults for correctness checks')
     parser.add_argument('--pressure-test-mode', type=int, default=0,
                        help='Pressure test mode. 0: don\'t do pressure test, 1: do pressure test without benchmarks, 2: do pressure test with benchmarks')
     parser.add_argument('--num-experts', type=int, default=256,

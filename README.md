@@ -1,9 +1,11 @@
 > **BW1000 / Broadcom Thor2 / SGLang 0.5.18 / vLLM 0.28.1**
 >
-> 本分支内置 rocSHMEM-das 源码。DeepEP r16 在以下两套镜像中均通过 BW1000（`gfx936`）双机 16 卡算子与框架通信验证。两套镜像均使用 PyTorch 2.11.0。
+> 本分支内置 rocSHMEM-das 源码。DeepEP r19 在以下两套镜像中均通过 BW1000（`gfx936`）双机 16 卡算子与框架通信验证。两套镜像均使用 PyTorch 2.11.0。
 >
 > - **SGLang 0.5.18** · DTK 26.04.1 · Python 3.10
 > - **vLLM 0.28.1** · DTK 26.10 · Python 3.12
+>
+> r19 调整了双机 16 卡高吞吐分块，修复了转置 FP8 缩放因子的读取和大分块同步。使用固定大小 RDMA 缓冲区时，请先核对[容量要求](thor2/README.md#ep16-缓冲区)。
 >
 > [构建与部署](thor2/README.md) · [优化与复验](thor2/OPTIMIZATION.md)
 

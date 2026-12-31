@@ -1614,6 +1614,8 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         scale_hidden_stride = static_cast<int>(x_scales->stride(1));
     }
 
+    EP_HOST_ASSERT(num_rdma_bytes >= config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks));
+
     // Allocate all tensors on comm stream if set
     // NOTES: do not allocate tensors upfront!
     auto compute_stream = get_current_torch_stream();
@@ -1646,7 +1648,6 @@ Buffer::internode_dispatch(const torch::Tensor &x, const std::optional<torch::Te
         gbl_channel_prefix_matrix  = cached_gbl_channel_prefix_matrix.value();
         recv_gbl_rank_prefix_sum   = cached_recv_gbl_rank_prefix_sum.value();
 
-        EP_HOST_ASSERT(num_rdma_bytes >= config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks));
         // Just a barrier and clean flags
         internode::cached_notify(
             hidden_int4, num_scales, num_topk, num_topk, num_ranks, num_channels, 0, nullptr,

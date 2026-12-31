@@ -23,6 +23,7 @@ export ROCSHMEM_GDA_RAIL_ONLY=1 DEEPEP_ENABLE_LL_LAYERED_OPT=1
 
 # BW1000 synchronous inference. Consume each async event before reusing
 # its Buffer. Set DEEPEP_SYNC_ON_CALLER=0 for concurrent compute streams.
+export DEEPEP_BNXT_EP16=${DEEPEP_BNXT_EP16:-1}
 export DEEPEP_SYNC_ON_CALLER=${DEEPEP_SYNC_ON_CALLER:-1}
 export DEEPEP_INTRA_SPECIALIZE=${DEEPEP_INTRA_SPECIALIZE:-1}
 export DEEPEP_LL_SPECIALIZE=${DEEPEP_LL_SPECIALIZE:-1}

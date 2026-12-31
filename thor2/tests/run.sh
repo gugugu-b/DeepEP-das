@@ -11,7 +11,7 @@ export ROCSHMEM_GDA_RAIL_ONLY=0 DEEPEP_ENABLE_LL_LAYERED_OPT=0
 nodes=$1 rank=$2 mode=$3
 case "$mode" in
  intranode|lowl-intra|lowl-sync-intra) [[ $nodes == 1 && $rank == 0 ]]; export MASTER_ADDR=127.0.0.1 ;;
- norm|layout-check|lowl|norm-pressure|lowl-pressure|lowl-sync) [[ $nodes == 2 && $rank =~ ^[01]$ ]]
+ norm|norm-bench|norm-default|norm-wrap|layout-check|lowl|norm-pressure|lowl-pressure|lowl-sync) [[ $nodes == 2 && $rank =~ ^[01]$ ]]
         export MASTER_ADDR=${MASTER_ADDR:?set MASTER_ADDR in /work/cluster.env} ;;
  *) exit 2 ;;
 esac
@@ -24,6 +24,9 @@ case "$mode" in
         if [[ $mode == lowl-pressure ]]; then args+=(--pressure-test); fi;;
  layout-check) args=(test_layout.py);;
  norm) args=(test_internode.py --pressure-test-mode=0);;
+ norm-bench) args=(bench_ep16.py --samples 40);;
+ norm-wrap) args=(bench_ep16.py --wrap --samples 5);;
+ norm-default) args=(test_internode.py --use-default-config --pressure-test-mode=1);;
  norm-pressure) args=(test_internode.py --pressure-test-mode="${NORM_PRESSURE_MODE:-1}");;
 esac
 if [[ -n ${EP_CANDIDATE:-} ]]; then
