@@ -1,18 +1,30 @@
-# vLLM 0.28.1 上的 BW1000 与 Broadcom Thor2 适配
+# BW1000 与 Broadcom Thor2 上的 DeepEP 适配（SGLang / vLLM）
 
 本分支以 DeepEP-das `bf4846d143` 为基础，把 rocSHMEM-das `fff826d1f7` 的源码直接放在 `third-party/rocshmem`。从本仓库创建工作副本后可直接构建，无需初始化子模块。
 
 [实现与复验](OPTIMIZATION.md)
 
-## 适用范围
+## 已验证的镜像
 
-- 镜像为 `harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12`，Python 3.12.12、PyTorch 2.11.0、DTK 26.10、gfx936。只安装本目录说明的 cp312 wheel，保留镜像其他推理依赖。
+DeepEP r16 在以下两个镜像中分别编译，均使用镜像自带的 PyTorch 2.11.0。镜像仓库前缀为 `harbor.sourcefind.cn:5443/hcu/admin/base/`。
+
+| 框架 | 镜像标签 | DTK | Python / wheel ABI | 双机 16 卡通信验证 |
+|---|---|---|---|---|
+| SGLang 0.5.18 | `sglang:0.5.18-ubuntu22.04-dtk26041-py3.10` | 26.04.1 | 3.10 / `cp310` | `DeepEPBuffer` 的 `DeepEPMode.AUTO`，覆盖高吞吐和 BF16、FP8 低延迟收发 |
+| vLLM 0.28.1 | `vllm:0.28.1-ubuntu22.04-dtk2610-py3.12` | 26.10 | 3.12 / `cp312` | `DeepEPLLAll2AllManager` 的 Buffer 复用、收发和数值回环 |
+
+**两套镜像的 wheel 不能混用。** 请在对应镜像中构建，并在同一专家并行组的所有节点上安装同一份 wheel。两套环境均已通过单机 8 卡和双机 16 卡算子验证。框架验证覆盖通信接口，未测量完整模型的推理性能。
+
+## 硬件与通信配置
+
 - 两台主机各 8 张 BW1000、8 个 bnxt_re 端口，驱动 235.2.117.0，xdp_size=15。每台机按本地卡号映射 bnxt_re0 到 bnxt_re7，GID 3。按实际环境设置引导网口和节点地址。
 - 用驱动源码核对 DV 头文件。上游结构体缺少末尾的 wqe_mode 字段，本分支使用同版本完整头文件。SQ 和 MSN 共用一块 host coherent 内存，CPU 地址注册 umem，GPU 使用映射地址。门铃写之前等待 HDP 写后回读。多队列路径补齐 put、signal、quiet 和 HDP lkey 选择。
 - Thor2 仅允许 `RDMA_ATOMIC=0`、`SQ_IN_HOST=2`、`DB_ORDER=3`，完整环境变量见 [env.sh](ops/env.sh)。不安全的取值会中止初始化。正常吞吐路径发布累计值，低延迟路径用单写者 8 字节 inline write。该分支内的 rocSHMEM 限 DeepEP 使用，不提供通用的远端原子累加或 CAS 语义。
 - 分层合并发送端反向跳过无效行，标志高 16 位存行号加一，低 48 位存该行 XOR 折叠值。无有效行时发 1。接收端以 64 位轮询并重新读尾行，直到哈希匹配。该校验只覆盖最后一个有效行，完整结果仍依赖独立数值回归。
 
-## 复现
+## vLLM 0.28.1 构建与部署
+
+下列脚本使用 `ep-thor2-vl` 容器。`prepare.sh` 会检查 vLLM 镜像标签，`install.sh` 会导入 vLLM 及其插件。SGLang 环境应在对应镜像内单独构建 `cp310` wheel，并使用 SGLang 的接口验证安装结果。
 
 在 SSH 配置中为两台测试机分别设置别名 `thor2-1` 和 `thor2-2`，使用可管理 Docker 的账户。将与内核驱动同版的用户态驱动源码包放在两台测试机的 `/tmp/libbnxt_re-235.2.117.0.tar.gz`。
 
@@ -46,7 +58,7 @@ done
 
 实际使用时，每台机器的每个进程都应在启动前执行 `source /work/ops/env.sh`，再启动 vLLM 或 DeepEP 程序。仅安装 wheel 不会自动开启所有优化。请勿在同一并行组中混用不同版本或配置。
 
-## 验证
+## vLLM 容器内的验证
 
 ```bash
 for mode in intranode norm lowl-intra lowl; do

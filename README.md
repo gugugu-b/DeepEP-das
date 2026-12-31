@@ -1,5 +1,11 @@
-> **BW1000 / Broadcom Thor2 / vLLM 0.28.1** · [构建与部署](thor2/README.md) · [优化与复验](thor2/OPTIMIZATION.md)
-> 本分支已内置 rocSHMEM-das 源码，针对 gfx936、DTK 26.10 和 Python 3.12 构建。
+> **BW1000 / Broadcom Thor2 / SGLang 0.5.18 / vLLM 0.28.1**
+>
+> 本分支内置 rocSHMEM-das 源码。DeepEP r16 在以下两套镜像中均通过 BW1000（`gfx936`）双机 16 卡算子与框架通信验证。两套镜像均使用 PyTorch 2.11.0。
+>
+> - **SGLang 0.5.18** · DTK 26.04.1 · Python 3.10
+> - **vLLM 0.28.1** · DTK 26.10 · Python 3.12
+>
+> [构建与部署](thor2/README.md) · [优化与复验](thor2/OPTIMIZATION.md)
 
 # DeepEP
 
