@@ -1,0 +1,70 @@
+# vLLM 0.28.1 上的 BW1000 与 Broadcom Thor2 适配
+
+本分支以 DeepEP-das `bf4846d143` 为基础，把 rocSHMEM-das `fff826d1f7` 的源码直接放在 `third-party/rocshmem`。从本仓库创建工作副本后可直接构建，无需初始化子模块。
+
+[实现与复验](OPTIMIZATION.md)
+
+## 适用范围
+
+- 镜像为 `harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12`，Python 3.12.12、PyTorch 2.11.0、DTK 26.10、gfx936。只安装本目录说明的 cp312 wheel，保留镜像其他推理依赖。
+- 两台主机各 8 张 BW1000、8 个 bnxt_re 端口，驱动 235.2.117.0，xdp_size=15。每台机按本地卡号映射 bnxt_re0 到 bnxt_re7，GID 3。按实际环境设置引导网口和节点地址。
+- 用驱动源码核对 DV 头文件。上游结构体缺少末尾的 wqe_mode 字段，本分支使用同版本完整头文件。SQ 和 MSN 共用一块 host coherent 内存，CPU 地址注册 umem，GPU 使用映射地址。门铃写之前等待 HDP 写后回读。多队列路径补齐 put、signal、quiet 和 HDP lkey 选择。
+- Thor2 仅允许 `RDMA_ATOMIC=0`、`SQ_IN_HOST=2`、`DB_ORDER=3`，完整环境变量见 [env.sh](ops/env.sh)。不安全的取值会中止初始化。正常吞吐路径发布累计值，低延迟路径用单写者 8 字节 inline write。该分支内的 rocSHMEM 限 DeepEP 使用，不提供通用的远端原子累加或 CAS 语义。
+- 分层合并发送端反向跳过无效行，标志高 16 位存行号加一，低 48 位存该行 XOR 折叠值。无有效行时发 1。接收端以 64 位轮询并重新读尾行，直到哈希匹配。该校验只覆盖最后一个有效行，完整结果仍依赖独立数值回归。
+
+## 复现
+
+在 SSH 配置中为两台测试机分别设置别名 `thor2-1` 和 `thor2-2`，使用可管理 Docker 的账户。将与内核驱动同版的用户态驱动源码包放在两台测试机的 `/tmp/libbnxt_re-235.2.117.0.tar.gz`。
+
+在两台主机创建 `/home/ep-thor2/vl/cluster.env`，该文件仅在本地部署中使用。以下为文档示例地址。请替换成实际可达的网络地址和接口名，两个节点的 MASTER_ADDR 一致，VLLM_HOST_IP 使用各自地址。
+
+```bash
+MASTER_ADDR=192.0.2.1
+VLLM_HOST_IP=192.0.2.1
+ROCSHMEM_BOOTSTRAP_SOCKET_IFNAME=eth0
+```
+
+以下命令在本地仓库根目录执行。
+
+```bash
+for node in thor2-1 thor2-2; do
+  git archive HEAD | ssh "$node" \
+    'mkdir -p /home/ep-thor2/vl/src && cd /home/ep-thor2/vl/src &&
+     tar xf - && bash thor2/ops/prepare.sh /tmp/libbnxt_re-235.2.117.0.tar.gz'
+done
+ssh thor2-1 'docker exec ep-thor2-vl bash ops/build.sh'
+mkdir -p wheels/r16
+ssh thor2-1 'cd /home/ep-thor2/vl/src/dist && tar cf - deep_ep-*.r16-*.whl' | tar xf - -C wheels/r16
+shasum -a 256 wheels/r16/*.whl > wheels/r16/SHA256SUMS
+for node in thor2-1 thor2-2; do
+  tar cf - wheels/r16 | ssh "$node" \
+    'cd /home/ep-thor2/vl && tar xf - && docker exec ep-thor2-vl bash ops/install.sh wheels/r16'
+done
+```
+
+每个版本目录只保留一个目标 wheel。安装脚本先核对校验清单，再使用 `pip install --no-index --no-deps --force-reinstall`，检查六个 Buffer 签名、扩展摘要和框架导入。安装操作限于本次创建的 ep-thor2-vl 容器。主机目录 `/home/ep-thor2/vl` 在容器内为 `/work`。
+
+实际使用时，每台机器的每个进程都应在启动前执行 `source /work/ops/env.sh`，再启动 vLLM 或 DeepEP 程序。仅安装 wheel 不会自动开启所有优化。请勿在同一并行组中混用不同版本或配置。
+
+## 验证
+
+```bash
+for mode in intranode norm lowl-intra lowl; do
+  bash thor2/ops/run-pair.sh "$mode" || break
+done
+bash thor2/ops/run-pair.sh layout-check
+bash thor2/ops/run-pair.sh lowl-sync-intra
+bash thor2/ops/run-pair.sh lowl-sync
+DEEPEP_LOWL_START_SEED=35 DEEPEP_LOWL_END_SEED=35 bash thor2/ops/run-pair.sh lowl-pressure
+```
+
+两台主机同时执行下列命令，server1 设 `rank=0`，server2 设 `rank=1`。一次只运行一个测试，避免争用 16 张卡。测试脚本直接为每台机器拉起 8 个子进程，也可设置 `USE_TORCHRUN=1` 使用原先的启动器。
+
+```bash
+docker exec ep-thor2-vl bash ops/manager.sh "$rank"
+docker exec ep-thor2-vl bash ops/stress.sh "$rank" all
+```
+
+压测按顺序运行历史种子 35、71，两个 norm seed 和 0–99 全部 lowl seed。每个 seed 执行 1 次参考和 20 次复验。也可把 `all` 换成 `history`、`norm` 或 `full`。每项退出码与原始日志写入 `/work/logs`，压测失败时停止后续项。重新运行同名任务前先归档旧日志。把每台主机的 logs 目录分别复制至本地 `logs/node1/logs`、`logs/node2/logs` 后运行 `python3 thor2/ops/report.py`。
+
+[框架测试](tests/test_vllm_manager.py) 用 vLLM 的 DeepEPLLAll2AllManager 分配 Buffer，生成 5120 维、384 个专家、top-k 6 的合成输入，检查 16 个 rank 收发与数值回环。算子单测隔离 RCCL，框架测试保留 RCCL RoCE。若容器中已有模型目录，可用 `python3 ops/probe_model.py MODEL_DIRECTORY` 检查模型支持。

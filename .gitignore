@@ -19,3 +19,5 @@ deep_ep/.calibration/
 *.whl
 *.so
 __pycache__/
+
+/cluster.env

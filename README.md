@@ -1,3 +1,6 @@
+> **BW1000 / Broadcom Thor2 / vLLM 0.28.1** · [构建与部署](thor2/README.md) · [优化与复验](thor2/OPTIMIZATION.md)
+> 本分支已内置 rocSHMEM-das 源码，针对 gfx936、DTK 26.10 和 Python 3.12 构建。
+
 # DeepEP
 
 DeepEP is a communication library tailored for Mixture-of-Experts (MoE) and expert parallelism (EP). It provides high-throughput and low-latency all-to-all GPU kernels, which are also known as MoE dispatch and combine. The library also supports low-precision operations, including FP8.
